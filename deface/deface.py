@@ -46,7 +46,7 @@ def verify_face(left, right):
 
 
 def draw_det(
-        frame, oframe, score, det_idx, x1, y1, x2, y2,
+        frame_idx, frame, oframe, score, det_idx, x1, y1, x2, y2,
         replacewith: str = 'blur',
         ellipse: bool = True,
         draw_scores: bool = False,
@@ -55,25 +55,29 @@ def draw_det(
         replaceimg = None,
         mosaicsize: int = 20
 ):
-    if len(exemptions) > 0 and x2 - x1 > 100 and y2 - y1 > 100:
+    if len(exemptions) > 0 and abs(x2 - x1) > 100 and abs(y2 - y1) > 100:
+        #"""
         ex1, ey1, ex2, ey2 = scale_bb(x1, y1, x2, y2, 2.0)
         ey1, ey2 = max(0, ey1), min(frame.shape[0] - 1, ey2)
         ex1, ex2 = max(0, ex1), min(frame.shape[1] - 1, ex2)
         eframe = frame[ey1:ey2, ex1:ex2]
+        #"""
+        #eframe = frame[y1:y2, x1:x2]
         path = os.path.join(os.getcwd(), os.path.basename(sys.argv[0])+".png")
         imageio.imsave(path, eframe)
         verification = True
-        for exemption in exemptions:
+        for i in range(len(exemptions)):
+            exemption = exemptions[i]
             try:
                 verification = DeepFace.verify(img1_path=os.path.basename(path), img2_path=os.path.basename(exemption))
                 try:
                     if sys.flags.debug:
                         print(str(verification))
                     try:
-                        if verification["verified"] and verification["distance"] > 0.2:
+                        if verification["verified"] and verification["distance"] > 0.2 and i+1 < len(exemptions):
                             face = os.path.join(os.getcwd(), os.path.basename(sys.argv[0])+"."+str(len(exemptions))+".png")
-                            for i in range(len(exemptions)):
-                                if verify_face(exemptions[i], path) < 0.2:
+                            for j in range(i+1, len(exemptions)):
+                                if verify_face(exemptions[j], path) < 0.2:
                                     face = None
                                     break
                             if face is not None:
@@ -81,11 +85,7 @@ def draw_det(
                                     imageio.imsave(face, eframe)
                     except KeyError as err:
                         pass
-                    verification = verification["verified"]
-                    if verification:
-                        if sys.flags.debug:
-                            print(exemption+" @ "+str(det_idx))
-                        break
+                    verification = not verification["verified"]
                 except KeyError as keyerr:
                     verification = True
                     if sys.flags.debug:
@@ -145,7 +145,7 @@ def draw_det(
 
 
 def anonymize_frame(
-        dets, frame, oframe, mask_scale,
+        dets, frame_idx, frame, oframe, mask_scale,
         replacewith, ellipse, draw_scores, exemptions, replaceimg, mosaicsize
 ):
     results = True
@@ -158,7 +158,7 @@ def anonymize_frame(
         y1, y2 = max(0, y1), min(frame.shape[0] - 1, y2)
         x1, x2 = max(0, x1), min(frame.shape[1] - 1, x2)
         result = draw_det(
-            frame, oframe, score, i, x1, y1, x2, y2,
+            frame_idx, frame, oframe, score, i, x1, y1, x2, y2,
             replacewith=replacewith,
             ellipse=ellipse,
             draw_scores=draw_scores,
@@ -244,6 +244,7 @@ def video_detect(
             opath, format='FFMPEG', mode='I', **_ffmpeg_config
         )
 
+    frame_idx = 0
     for frame in read_iter:
         # Perform network inference, get bb dets but discard landmark predictions
         dets, _ = centerface(frame, threshold=threshold)
@@ -252,10 +253,11 @@ def video_detect(
             oframe = copy.deepcopy(oframe)
 
         exemptions = anonymize_frame(
-            dets, frame, oframe, mask_scale=mask_scale,
+            dets, frame_idx, frame, oframe, mask_scale=mask_scale,
             replacewith=replacewith, ellipse=ellipse, draw_scores=draw_scores,
             exemptions=exemptions, replaceimg=replaceimg, mosaicsize=mosaicsize
         )
+        frame_idx += 1
 
         if opath is not None:
             writer.append_data(oframe)
@@ -301,7 +303,7 @@ def image_detect(
         oframe = copy.deepcopy(oframe)
 
     exemptions = anonymize_frame(
-        dets, frame, oframe, mask_scale=mask_scale,
+        dets, 0, frame, oframe, mask_scale=mask_scale,
         replacewith=replacewith, ellipse=ellipse, draw_scores=draw_scores,
         exemptions=exemptions, replaceimg=replaceimg, mosaicsize=mosaicsize
     )
@@ -356,7 +358,7 @@ def get_anonymized_image(frame,
         oframe = copy.deepcopy(oframe)
 
     exemptions = anonymize_frame(
-        dets, frame, oframe, mask_scale=mask_scale,
+        dets, 0, frame, oframe, mask_scale=mask_scale,
         replacewith=replacewith, ellipse=ellipse, draw_scores=draw_scores,
         exemptions=exemptions, replaceimg=replaceimg
     )
@@ -457,7 +459,7 @@ def main():
             # or an invalid path. The latter two cases are handled below.
             ipaths.append(path)
 
-    
+
     exemptions = []
     exemption_faces = []
     base_opath = args.output
@@ -502,11 +504,18 @@ def main():
                 # Clip bb coordinates to valid frame region
                 y1, y2 = max(0, y1), min(exemption.shape[0] - 1, y2)
                 x1, x2 = max(0, x1), min(exemption.shape[1] - 1, x2)
+                #"""
+                ex1, ey1, ex2, ey2 = scale_bb(x1, y1, x2, y2, 2.0)
+                ey1, ey2 = max(0, ey1), min(exemption.shape[0] - 1, ey2)
+                ex1, ex2 = max(0, ex1), min(exemption.shape[1] - 1, ex2)
+                eframe = exemption[ey1:ey2, ex1:ex2]
+                #"""
+                #eframe = exemption[y1:y2, x1:x2]
                 exemption_face = os.path.join(os.getcwd(), os.path.basename(sys.argv[0])+"."+str(i)+"."+str(j)+".png")
                 if sys.flags.debug:
                     print(exemption_face)
                 if not os.path.exists(exemption_face):
-                    imageio.imsave(exemption_face, exemption[y1:y2, x1:x2])
+                    imageio.imsave(exemption_face, eframe)
                 exemption_faces.append(exemption_face)
         exemption_length = len(exemption_faces)
         while True:
