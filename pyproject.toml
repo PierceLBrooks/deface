@@ -23,6 +23,7 @@ dependencies = [
     "tqdm",
     "scikit-image",
     "opencv-python",
+    "deepface"
 ]
 
 [project.optional-dependencies]
