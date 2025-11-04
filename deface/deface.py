@@ -8,7 +8,7 @@ import mimetypes
 import os
 import sys
 import copy
-from typing import Dict, Tuple
+from typing import Dict, Tuple, List
 
 import tqdm
 import skimage.draw
@@ -40,29 +40,33 @@ def verify_face(left, right):
         if verification["verified"]:
             return verification["distance"]
         return 1.0
+    except KeyboardInterrupt as err:
+        return None
     except:
         pass
     return 1.0
 
 
 def draw_det(
-        frame_idx, frame, oframe, score, det_idx, x1, y1, x2, y2,
+        frame_idx, frame, oframe, score, det_idx, x1, y1, x2, y2, ox1, oy1, ox2, oy2,
         replacewith: str = 'blur',
         ellipse: bool = True,
         draw_scores: bool = False,
         ovcolor: Tuple[int] = (0, 0, 0),
-        exemptions = [],
+        exemptions: List[str] = [],
         replaceimg = None,
-        mosaicsize: int = 20
+        mosaicsize: int = 20,
+        past = [],
+        skip: bool = False
 ):
-    if len(exemptions) > 0 and abs(x2 - x1) > 100 and abs(y2 - y1) > 100:
+    if len(exemptions) > 0 and abs(x2 - x1) > 100 and abs(y2 - y1) > 100 and not skip:
         #"""
-        ex1, ey1, ex2, ey2 = scale_bb(x1, y1, x2, y2, 2.0)
+        ex1, ey1, ex2, ey2 = scale_bb(ox1, oy1, ox2, oy2, 2.0)
         ey1, ey2 = max(0, ey1), min(frame.shape[0] - 1, ey2)
         ex1, ex2 = max(0, ex1), min(frame.shape[1] - 1, ex2)
         eframe = frame[ey1:ey2, ex1:ex2]
         #"""
-        #eframe = frame[y1:y2, x1:x2]
+        #eframe = frame[oy1:oy2, ox1:ox2]
         path = os.path.join(os.getcwd(), os.path.basename(sys.argv[0])+".png")
         imageio.imsave(path, eframe)
         verification = True
@@ -71,13 +75,16 @@ def draw_det(
             try:
                 verification = DeepFace.verify(img1_path=os.path.basename(path), img2_path=os.path.basename(exemption))
                 try:
-                    if sys.flags.debug:
-                        print(str(verification))
                     try:
                         if verification["verified"] and verification["distance"] > 0.2 and i+1 < len(exemptions):
                             face = os.path.join(os.getcwd(), os.path.basename(sys.argv[0])+"."+str(len(exemptions))+".png")
                             for j in range(i+1, len(exemptions)):
-                                if verify_face(exemptions[j], path) < 0.2:
+                                facial = verify_face(exemptions[j], path)
+                                if facial == None:
+                                    if sys.flags.debug:
+                                        print("KeyboardInterrupt")
+                                    return None
+                                if facial < 0.2:
                                     face = None
                                     break
                             if face is not None:
@@ -94,8 +101,12 @@ def draw_det(
                 verification = True
                 if sys.flags.debug:
                     logging.error(traceback.format_exc())
-                if ("img1_path" in str(traceback.format_exc())):
+                if "img1_path" in str(traceback.format_exc()):
                     break
+            except KeyboardInterrupt as err:
+                if sys.flags.debug:
+                    print("KeyboardInterrupt")
+                return None
             if not verification:
                 if sys.flags.debug:
                     print(exemption+" @ "+str(det_idx))
@@ -109,11 +120,11 @@ def draw_det(
     elif replacewith == 'blur':
         bf = 2  # blur factor (number of pixels in each dimension that the face will be reduced to)
         blurred_box =  cv2.blur(
-            oframe[y1:y2, x1:x2],
+            frame[y1:y2, x1:x2],
             (abs(x2 - x1) // bf, abs(y2 - y1) // bf)
         )
         if ellipse:
-            roibox = oframe[y1:y2, x1:x2]
+            roibox = frame[y1:y2, x1:x2]
             # Get y and x coordinate lists of the "bounding ellipse"
             ey, ex = skimage.draw.ellipse((y2 - y1) // 2, (x2 - x1) // 2, (y2 - y1) // 2, (x2 - x1) // 2)
             roibox[ey, ex] = blurred_box[ey, ex]
@@ -145,31 +156,62 @@ def draw_det(
 
 
 def anonymize_frame(
-        dets, frame_idx, frame, oframe, mask_scale,
-        replacewith, ellipse, draw_scores, exemptions, replaceimg, mosaicsize
+        dets, past, frame_idx, frame, oframe, mask_scale,
+        replacewith, ellipse, draw_scores, exemptions, replaceimg, mosaicsize, skips
 ):
+    skip = False
     results = True
     exemption_length = len(exemptions)
+    updates = []
+    if len(past) > 0 and skips > 0:
+        temp = frame_idx % (skips + 1)
+        if temp - 1 < len(past) and not temp == 0:
+            skip = True
+            if len(dets) == 0:
+                dets += past[temp - 1]
     for i, det in enumerate(dets):
+        update = []
+        draw = True
+        if not skip:
+            det = det[:5]
         boxes, score = det[:4], det[4]
-        x1, y1, x2, y2 = boxes.astype(int)
-        x1, y1, x2, y2 = scale_bb(x1, y1, x2, y2, mask_scale)
+        if skip:
+            boxes = np.array(boxes)
+        ox1, oy1, ox2, oy2 = boxes.astype(int)
+        x1, y1, x2, y2 = scale_bb(ox1, oy1, ox2, oy2, mask_scale)
         # Clip bb coordinates to valid frame region
         y1, y2 = max(0, y1), min(frame.shape[0] - 1, y2)
         x1, x2 = max(0, x1), min(frame.shape[1] - 1, x2)
-        result = draw_det(
-            frame_idx, frame, oframe, score, i, x1, y1, x2, y2,
-            replacewith=replacewith,
-            ellipse=ellipse,
-            draw_scores=draw_scores,
-            exemptions=exemptions,
-            replaceimg=replaceimg,
-            mosaicsize=mosaicsize
-        )
+        if len(det) > 5:
+            draw = det[5]
+        result = True
+        if draw:
+            result = draw_det(
+                frame_idx, frame, oframe, score, i, x1, y1, x2, y2, ox1, oy1, ox2, oy2,
+                replacewith=replacewith,
+                ellipse=ellipse,
+                draw_scores=draw_scores,
+                exemptions=exemptions,
+                replaceimg=replaceimg,
+                mosaicsize=mosaicsize,
+                past=past,
+                skip=skip
+            )
+            if result is None:
+                return None, None
+        else:
+            result = False
         if not result:
             if sys.flags.debug:
                 print(str(i))
             results = False
+        update.append(ox1)
+        update.append(oy1)
+        update.append(ox2)
+        update.append(oy2)
+        update.append(score)
+        update.append(result)
+        updates.append(update)
     if not results:
         while True:
             path = os.path.join(os.getcwd(), os.path.basename(sys.argv[0])+"."+str(exemption_length)+".png")
@@ -179,7 +221,7 @@ def anonymize_frame(
             if path in exemptions:
                 continue
             exemptions.append(path)
-    return exemptions
+    return exemptions, updates
 
 
 def cam_read_iter(reader):
@@ -200,11 +242,12 @@ def video_detect(
         ellipse: bool,
         draw_scores: bool,
         ffmpeg_config: Dict[str, str],
-        exemptions = [],
+        exemptions: List[str] = [],
         replaceimg = None,
-        keep_audio: bool = False,
+        keep_audio: bool = True,
         mosaicsize: int = 20,
-        disable_progress_output = False
+        disable_progress_output: bool = False,
+        skips: int = 0
 ):
     try:
         if 'fps' in ffmpeg_config:
@@ -245,18 +288,32 @@ def video_detect(
         )
 
     frame_idx = 0
+    past = []
     for frame in read_iter:
+        dets = []
         # Perform network inference, get bb dets but discard landmark predictions
-        dets, _ = centerface(frame, threshold=threshold)
+        if len(past) > 0 and skips > 0:
+            if frame_idx % (skips + 1) == 0:
+                dets, _ = centerface(frame, threshold=threshold)
+        else:
+            dets, _ = centerface(frame, threshold=threshold)
         oframe = frame
         if len(exemptions) > 0:
             oframe = copy.deepcopy(oframe)
 
-        exemptions = anonymize_frame(
-            dets, frame_idx, frame, oframe, mask_scale=mask_scale,
+        exemptions, updates = anonymize_frame(
+            dets, past, frame_idx, frame, oframe, mask_scale=mask_scale,
             replacewith=replacewith, ellipse=ellipse, draw_scores=draw_scores,
-            exemptions=exemptions, replaceimg=replaceimg, mosaicsize=mosaicsize
+            exemptions=exemptions, replaceimg=replaceimg, mosaicsize=mosaicsize, skips=skips
         )
+        if exemptions is None or updates is None:
+            if sys.flags.debug:
+                print("KeyboardInterrupt")
+            break
+        if skips > 0 and (len(past) == 0 or frame_idx % (skips + 1) == 0):
+            past.append(updates)
+        if len(past) > skips:
+            past = past[1:]
         frame_idx += 1
 
         if opath is not None:
@@ -285,7 +342,7 @@ def image_detect(
         draw_scores: bool,
         enable_preview: bool,
         keep_metadata: bool,
-        exemptions = [],
+        exemptions: List[str] = [],
         replaceimg = None,
         mosaicsize: int = 20,
 ):
@@ -303,9 +360,9 @@ def image_detect(
         oframe = copy.deepcopy(oframe)
 
     exemptions = anonymize_frame(
-        dets, 0, frame, oframe, mask_scale=mask_scale,
+        dets, [], 0, frame, oframe, mask_scale=mask_scale,
         replacewith=replacewith, ellipse=ellipse, draw_scores=draw_scores,
-        exemptions=exemptions, replaceimg=replaceimg, mosaicsize=mosaicsize
+        exemptions=exemptions, replaceimg=replaceimg, mosaicsize=mosaicsize, skips=0
     )
 
     if enable_preview:
@@ -343,7 +400,7 @@ def get_anonymized_image(frame,
                          mask_scale: float,
                          ellipse: bool,
                          draw_scores: bool,
-                         exemptions = [],
+                         exemptions: List[str] = [],
                          replaceimg = None
                          ):
     """
@@ -358,9 +415,9 @@ def get_anonymized_image(frame,
         oframe = copy.deepcopy(oframe)
 
     exemptions = anonymize_frame(
-        dets, 0, frame, oframe, mask_scale=mask_scale,
+        dets, [], 0, frame, oframe, mask_scale=mask_scale,
         replacewith=replacewith, ellipse=ellipse, draw_scores=draw_scores,
-        exemptions=exemptions, replaceimg=replaceimg
+        exemptions=exemptions, replaceimg=replaceimg, skips=0
     )
 
     return oframe
@@ -377,6 +434,9 @@ def parse_cli_args():
     parser.add_argument(
         '--output', '-o', default=None, metavar='O',
         help='Output file name. Defaults to input path + postfix "_anonymized".')
+    parser.add_argument(
+        '--skips', default=0, type=int, metavar='O',
+        help='Allow a video frame processing skip to accelerate output iteration.')
     parser.add_argument(
         '--thresh', '-t', default=0.2, type=float, metavar='T',
         help='Detection threshold (tune this to trade off between false positive and false negative rate). Default: 0.2.')
@@ -408,7 +468,7 @@ def parse_cli_args():
         '--mosaicsize', default=20, type=int, metavar='width',
         help='Setting the mosaic size. Requires --replacewith mosaic option. Default: 20.')
     parser.add_argument(
-        '--keep-audio', '-k', default=False, action='store_true',
+        '--keep-audio', '-k', default=True, action='store_true',
         help='Keep audio from video source file and copy it over to the output (only applies to videos).')
     parser.add_argument(
         '--ffmpeg-config', default={"codec": "libx264"}, type=json.loads,
@@ -478,6 +538,7 @@ def main():
     keep_metadata = args.keep_metadata
     replaceimg = None
     disable_progress_output = args.disable_progress_output
+    skips = args.skips
 
     if in_shape is not None:
         w, h = in_shape.split('x')
@@ -486,6 +547,7 @@ def main():
         replaceimg = imageio.imread(args.replaceimg)
         print(f'After opening {args.replaceimg} shape: {replaceimg.shape}')
     if args.exemptions is not None:
+        centerface = CenterFace(in_shape=None, backend='auto')
         if os.path.exists(args.exemptions):
             if os.path.isdir(args.exemptions):
                 for root, folders, files in os.walk(args.exemptions):
@@ -495,7 +557,6 @@ def main():
             else:
                 exemptions.append(imageio.imread(args.exemptions))
         for i, exemption in enumerate(exemptions):
-            centerface = CenterFace(in_shape=None, backend='auto')
             dets, _ = centerface(exemption, threshold=threshold)
             for j, det in enumerate(dets):
                 boxes, score = det[:4], det[4]
@@ -567,7 +628,8 @@ def main():
                 exemptions=exemption_faces,
                 replaceimg=replaceimg,
                 mosaicsize=mosaicsize,
-                disable_progress_output=disable_progress_output
+                disable_progress_output=disable_progress_output,
+                skips=skips
             )
         elif filetype == 'image':
             image_detect(
