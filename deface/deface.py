@@ -24,6 +24,55 @@ from deface.centerface import CenterFace
 from deepface import DeepFace
 
 
+def overlap_bb(left, right):
+    """
+    if left[0] > left[2]:
+        return 0.0
+    if left[1] > left[3]:
+        return 0.0
+    if right[0] > right[2]:
+        return 0.0
+    if right[1] > right[3]:
+        return 0.0
+    """
+
+    x_left = max(left[0], right[0])
+    y_top = max(left[1], right[1])
+    x_right = min(left[2], right[2])
+    y_bottom = min(left[3], right[3])
+
+    if x_right < x_left or y_bottom < y_top:
+        return 0.0
+
+    intersection_area = ((x_right - x_left) + 1) * ((y_bottom - y_top) + 1)
+
+    left_area = ((left[2] - left[0]) + 1) * ((left[3] - left[1]) + 1)
+    right_area = ((right[2] - right[0]) + 1) * ((right[3] - right[1]) + 1)
+
+    area = intersection_area / float((left_area + right_area) - intersection_area)
+    return min(max(area, 0.0), 1.0)
+
+
+def contain_bb(x1, y1, x2, y2, x, y):
+    if sys.flags.debug:
+        print(str(tuple([x1, y1, x2, y2, x, y])))
+    if x >= x1 and x <= x2 and y >= y1 and y <= y2:
+        return True
+    return False
+
+
+def intersect_bb(left, right):
+    if contain_bb(left[0], left[1], left[2], left[3], right[0], right[1]):
+        return True
+    if contain_bb(left[0], left[1], left[2], left[3], right[0], right[3]):
+        return True
+    if contain_bb(left[0], left[1], left[2], left[3], right[1], right[1]):
+        return True
+    if contain_bb(left[0], left[1], left[2], left[3], right[1], right[3]):
+        return True
+    return False
+
+
 def scale_bb(x1, y1, x2, y2, mask_scale=1.0):
     s = mask_scale - 1.0
     h, w = y2 - y1, x2 - x1
@@ -57,8 +106,24 @@ def draw_det(
         replaceimg = None,
         mosaicsize: int = 20,
         past = [],
-        skip: bool = False
+        skip: bool = False,
+        drifts: int = 0
 ):
+    if drifts > 0:
+        intersections = 0.0
+        left = (ox1, oy1, ox2, oy2)
+        for i in range(min(len(past), drifts)):
+            if len(past[i]) == 0:
+                continue
+            for j in range(len(past[i])):
+                right = tuple(past[i][j][:4])
+                #if intersect_bb(left, right) or intersect_bb(right, left):
+                intersection = overlap_bb(left, right)
+                if past[i][j][len(past[i][j]) - 1]:
+                    intersection *= -1.0
+                intersections += intersection
+        if intersections > float(min(len(past), drifts)) * 0.5:
+            return False
     if len(exemptions) > 0 and abs(x2 - x1) > 100 and abs(y2 - y1) > 100 and not skip:
         #"""
         ex1, ey1, ex2, ey2 = scale_bb(ox1, oy1, ox2, oy2, 2.0)
@@ -157,7 +222,7 @@ def draw_det(
 
 def anonymize_frame(
         dets, past, frame_idx, frame, oframe, mask_scale,
-        replacewith, ellipse, draw_scores, exemptions, replaceimg, mosaicsize, skips
+        replacewith, ellipse, draw_scores, exemptions, replaceimg, mosaicsize, skips, drifts
 ):
     skip = False
     results = True
@@ -168,7 +233,7 @@ def anonymize_frame(
         if temp - 1 < len(past) and not temp == 0:
             skip = True
             if len(dets) == 0:
-                dets += past[temp - 1]
+                dets += past[(len(past) - 1) - (temp - 1)]
     for i, det in enumerate(dets):
         update = []
         draw = True
@@ -195,7 +260,8 @@ def anonymize_frame(
                 replaceimg=replaceimg,
                 mosaicsize=mosaicsize,
                 past=past,
-                skip=skip
+                skip=skip,
+                drifts=drifts
             )
             if result is None:
                 return None, None
@@ -205,13 +271,14 @@ def anonymize_frame(
             if sys.flags.debug:
                 print(str(i))
             results = False
-        update.append(ox1)
-        update.append(oy1)
-        update.append(ox2)
-        update.append(oy2)
-        update.append(score)
-        update.append(result)
-        updates.append(update)
+        if skips > 0 or drifts > 0:
+            update.append(ox1)
+            update.append(oy1)
+            update.append(ox2)
+            update.append(oy2)
+            update.append(score)
+            update.append(result)
+            updates.append(update)
     if not results:
         while True:
             path = os.path.join(os.getcwd(), os.path.basename(sys.argv[0])+"."+str(exemption_length)+".png")
@@ -247,7 +314,8 @@ def video_detect(
         keep_audio: bool = True,
         mosaicsize: int = 20,
         disable_progress_output: bool = False,
-        skips: int = 0
+        skips: int = 0,
+        drifts: int = 0
 ):
     try:
         if 'fps' in ffmpeg_config:
@@ -304,15 +372,15 @@ def video_detect(
         exemptions, updates = anonymize_frame(
             dets, past, frame_idx, frame, oframe, mask_scale=mask_scale,
             replacewith=replacewith, ellipse=ellipse, draw_scores=draw_scores,
-            exemptions=exemptions, replaceimg=replaceimg, mosaicsize=mosaicsize, skips=skips
+            exemptions=exemptions, replaceimg=replaceimg, mosaicsize=mosaicsize, skips=skips, drifts=drifts
         )
         if exemptions is None or updates is None:
             if sys.flags.debug:
                 print("KeyboardInterrupt")
             break
-        if skips > 0 and (len(past) == 0 or frame_idx % (skips + 1) == 0):
+        if (skips > 0 or drifts > 0) and (len(past) == 0 or frame_idx % (skips + 1) == 0):
             past.append(updates)
-        if len(past) > skips:
+        if len(past) > max(skips, drifts):
             past = past[1:]
         frame_idx += 1
 
@@ -362,7 +430,7 @@ def image_detect(
     exemptions = anonymize_frame(
         dets, [], 0, frame, oframe, mask_scale=mask_scale,
         replacewith=replacewith, ellipse=ellipse, draw_scores=draw_scores,
-        exemptions=exemptions, replaceimg=replaceimg, mosaicsize=mosaicsize, skips=0
+        exemptions=exemptions, replaceimg=replaceimg, mosaicsize=mosaicsize, skips=0, drifts=0
     )
 
     if enable_preview:
@@ -417,7 +485,7 @@ def get_anonymized_image(frame,
     exemptions = anonymize_frame(
         dets, [], 0, frame, oframe, mask_scale=mask_scale,
         replacewith=replacewith, ellipse=ellipse, draw_scores=draw_scores,
-        exemptions=exemptions, replaceimg=replaceimg, skips=0
+        exemptions=exemptions, replaceimg=replaceimg, skips=0, drifts=0
     )
 
     return oframe
@@ -437,6 +505,9 @@ def parse_cli_args():
     parser.add_argument(
         '--skips', default=0, type=int, metavar='O',
         help='Allow a video frame processing skip to accelerate output iteration.')
+    parser.add_argument(
+        '--drifts', default=0, type=int, metavar='O',
+        help='Specify an interval of video frames that recently blurred regions must remain blurred.')
     parser.add_argument(
         '--thresh', '-t', default=0.2, type=float, metavar='T',
         help='Detection threshold (tune this to trade off between false positive and false negative rate). Default: 0.2.')
@@ -539,6 +610,7 @@ def main():
     replaceimg = None
     disable_progress_output = args.disable_progress_output
     skips = args.skips
+    drifts = args.drifts
 
     if in_shape is not None:
         w, h = in_shape.split('x')
@@ -629,7 +701,8 @@ def main():
                 replaceimg=replaceimg,
                 mosaicsize=mosaicsize,
                 disable_progress_output=disable_progress_output,
-                skips=skips
+                skips=skips,
+                drifts=drifts
             )
         elif filetype == 'image':
             image_detect(
